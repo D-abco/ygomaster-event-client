@@ -1,6 +1,8 @@
+use sha2::{Digest, Sha256};
+
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process,
     time::{SystemTime, UNIX_EPOCH},
@@ -10,6 +12,21 @@ const LATEST_RELEASE_API: &str = "https://api.github.com/repos/pixeltris/YgoMast
 
 const LINUX_RUNTIME_URL: &str =
     "https://github.com/pixeltris/YgoMaster/releases/download/v1.50/YgoMaster-Linux-Data-v1.zip";
+
+/// GitHub publishes no digest for this older asset, so it is pinned here.
+const LINUX_RUNTIME_SHA256: &str =
+    "292e2b91110f6217d5378925dd1c19ddc914c953da79b79dd029e997765ff647";
+
+const USER_AGENT: &str = concat!("YgoLauncher/", env!("CARGO_PKG_VERSION"));
+
+/// Covers the whole transfer, so it must leave room for slow connections.
+const DOWNLOAD_TIMEOUT_SECONDS: u64 = 900;
+
+struct Release {
+    version: String,
+    url: String,
+    sha256: Option<String>,
+}
 
 pub fn install_or_repair<F>(game_path: &Path, mut progress: F) -> Result<(), String>
 where
@@ -25,11 +42,11 @@ where
 
     progress("Checking latest YgoMaster release...");
 
-    let (version, release_url) = latest_release()?;
+    let release = latest_release()?;
 
-    progress(&format!("Downloading YgoMaster {version}..."));
+    progress(&format!("Downloading YgoMaster {}...", release.version));
 
-    download_release_asset(&release_url, &release_archive)?;
+    download(&release.url, &release_archive, release.sha256.as_deref())?;
 
     progress("Extracting YgoMaster...");
 
@@ -46,7 +63,11 @@ where
 
         progress("Downloading Linux runtime...");
 
-        download(LINUX_RUNTIME_URL, &runtime_archive)?;
+        download(
+            LINUX_RUNTIME_URL,
+            &runtime_archive,
+            Some(LINUX_RUNTIME_SHA256),
+        )?;
 
         progress("Extracting Linux runtime...");
 
@@ -67,7 +88,7 @@ where
 
     progress("Installing YgoMaster...");
 
-    replace_installation(game_path, &staged, &version)?;
+    replace_installation(game_path, &staged, &release.version)?;
 
     progress("Validating installation...");
 
@@ -77,13 +98,20 @@ where
 
     Ok(())
 }
-fn latest_release() -> Result<(String, String), String> {
+
+fn latest_release() -> Result<Release, String> {
     let response = minreq::get(LATEST_RELEASE_API)
-        .with_header("User-Agent", "YgoLauncher/0.4")
+        .with_header("User-Agent", USER_AGENT)
         .with_header("Accept", "application/vnd.github+json")
         .with_timeout(30)
         .send()
         .map_err(|error| format!("Could not check latest YgoMaster release: {error}"))?;
+
+    if matches!(response.status_code, 403 | 429) {
+        return Err(
+            "GitHub is limiting requests from your network. Try again in an hour.".to_owned(),
+        );
+    }
 
     if !(200..300).contains(&response.status_code) {
         return Err(format!(
@@ -112,27 +140,40 @@ fn latest_release() -> Result<(String, String), String> {
         .and_then(|value| value.as_array())
         .ok_or_else(|| "GitHub release did not contain any assets.".to_owned())?;
 
-    let download_url = assets
+    let asset = assets
         .iter()
         .find(|asset| {
             asset.get("name").and_then(|value| value.as_str()) == Some(expected_asset.as_str())
         })
-        .and_then(|asset| asset.get("url"))
-        .and_then(|value| value.as_str())
         .ok_or_else(|| {
             format!("Latest YgoMaster release {version} does not contain {expected_asset}.")
-        })?
+        })?;
+
+    let url = asset
+        .get("url")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| format!("GitHub did not provide a download for {expected_asset}."))?
         .to_owned();
 
-    Ok((version, download_url))
+    let sha256 = asset
+        .get("digest")
+        .and_then(|value| value.as_str())
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .map(str::to_owned);
+
+    Ok(Release {
+        version,
+        url,
+        sha256,
+    })
 }
 
-fn download_release_asset(url: &str, destination: &Path) -> Result<(), String> {
+fn download(url: &str, destination: &Path, sha256: Option<&str>) -> Result<(), String> {
     let mut response = minreq::get(url)
-        .with_header("User-Agent", "YgoLauncher/0.4")
+        .with_header("User-Agent", USER_AGENT)
+        // Makes GitHub's asset API return the file instead of its metadata.
         .with_header("Accept", "application/octet-stream")
-        .with_header("X-GitHub-Api-Version", "2026-03-10")
-        .with_timeout(120)
+        .with_timeout(DOWNLOAD_TIMEOUT_SECONDS)
         .send_lazy()
         .map_err(|error| format!("Download failed: {error}"))?;
 
@@ -146,41 +187,43 @@ fn download_release_asset(url: &str, destination: &Path) -> Result<(), String> {
     let mut output = File::create(destination)
         .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
 
-    io::copy(&mut response, &mut output).map_err(|error| {
+    let actual = copy_hashed(&mut response, &mut output).map_err(|error| {
         format!(
             "Download failed while writing {}: {error}",
             destination.display()
         )
     })?;
 
-    Ok(())
+    match sha256 {
+        Some(expected) if !expected.eq_ignore_ascii_case(&actual) => Err(
+            "The download is corrupt or was modified (checksum mismatch). Try again.".to_owned(),
+        ),
+        _ => Ok(()),
+    }
 }
 
-fn download(url: &str, destination: &Path) -> Result<(), String> {
-    let mut response = minreq::get(url)
-        .with_header("User-Agent", "YgoLauncher/0.4")
-        .with_timeout(120)
-        .send_lazy()
-        .map_err(|error| format!("Download failed: {error}"))?;
+/// Copies everything and returns the SHA-256 of the data in hex.
+fn copy_hashed(input: &mut impl Read, output: &mut impl Write) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
 
-    if !(200..300).contains(&response.status_code) {
-        return Err(format!(
-            "Download returned HTTP {} {}",
-            response.status_code, response.reason_phrase,
-        ));
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+
+        hasher.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
     }
 
-    let mut output = File::create(destination)
-        .map_err(|error| format!("Could not create {}: {error}", destination.display()))?;
-
-    io::copy(&mut response, &mut output).map_err(|error| {
-        format!(
-            "Download failed while writing {}: {error}",
-            destination.display()
-        )
-    })?;
-
-    Ok(())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn extract_zip(archive_path: &Path, destination: &Path) -> Result<(), String> {
@@ -202,6 +245,14 @@ fn replace_installation(game_path: &Path, staged: &Path, version: &str) -> Resul
     let destination = game_path.join("YgoMaster");
 
     let backup = game_path.join(".ygolauncher-backup");
+
+    // A backup without an installation means an earlier run was interrupted, so
+    // the backup is the only copy left. Restore it instead of deleting it.
+    if backup.exists() && !destination.exists() {
+        fs::rename(&backup, &destination).map_err(|error| {
+            format!("Could not restore the previous YgoMaster installation: {error}")
+        })?;
+    }
 
     if backup.exists() {
         fs::remove_dir_all(&backup).map_err(|error| {
@@ -337,12 +388,12 @@ fn require_file(root: &Path, relative: &str) -> Result<(), String> {
     }
 }
 
-struct WorkDirectory {
-    path: PathBuf,
+pub struct WorkDirectory {
+    pub path: PathBuf,
 }
 
 impl WorkDirectory {
-    fn create() -> Result<Self, String> {
+    pub fn create() -> Result<Self, String> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -360,5 +411,95 @@ impl WorkDirectory {
 impl Drop for WorkDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn staged_release(root: &Path) -> PathBuf {
+        let staged = root.join("staged");
+
+        for file in [
+            "YgoMasterClient.exe",
+            "YgoMaster.exe",
+            "MonoRun.exe",
+            "mono/runtime",
+            "Data/ClientData/ClientSettings.json",
+        ] {
+            write(&staged.join(file), "new");
+        }
+
+        staged
+    }
+
+    #[test]
+    fn copy_hashed_matches_a_known_digest() {
+        let mut output = Vec::new();
+        let digest = copy_hashed(&mut "abc".as_bytes(), &mut output).unwrap();
+
+        assert_eq!(output, b"abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_install_keeps_the_only_copy() {
+        let work = WorkDirectory::create().unwrap();
+        let game = work.path.join("game");
+        let staged = staged_release(&work.path);
+
+        // The previous run moved the installation away and then died.
+        write(&game.join(".ygolauncher-backup/deck.json"), "precious");
+
+        replace_installation(&game, &staged, "v2").unwrap();
+
+        assert!(game.join("YgoMaster/YgoMasterClient.exe").is_file());
+        assert_eq!(
+            fs::read_to_string(game.join(".ygolauncher-backup/deck.json")).unwrap(),
+            "precious"
+        );
+    }
+
+    #[test]
+    fn a_failed_install_restores_the_previous_one() {
+        let work = WorkDirectory::create().unwrap();
+        let game = work.path.join("game");
+
+        write(&game.join("YgoMaster/deck.json"), "precious");
+
+        // An incomplete release fails validation.
+        let staged = work.path.join("broken");
+        write(&staged.join("YgoMaster.exe"), "new");
+
+        assert!(replace_installation(&game, &staged, "v2").is_err());
+        assert_eq!(
+            fs::read_to_string(game.join("YgoMaster/deck.json")).unwrap(),
+            "precious"
+        );
+    }
+
+    /// Downloads the real release into a fake game folder:
+    /// `cargo test -- --ignored`
+    #[test]
+    #[ignore = "needs network access"]
+    fn installs_the_latest_release() {
+        let work = WorkDirectory::create().unwrap();
+        let game = work.path.join("game");
+
+        write(&game.join("masterduel.exe"), "");
+        fs::create_dir_all(game.join("masterduel_Data")).unwrap();
+
+        install_or_repair(&game, |_| {}).unwrap();
+
+        assert!(game.join("YgoMaster/.ygolauncher-version").is_file());
     }
 }

@@ -1,72 +1,104 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::Path,
+    process::{Child, Command, ExitStatus},
+    thread,
+    time::{Duration, Instant},
+};
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
-pub fn launch_client(game_path: &Path) -> Result<(), String> {
+/// How long to watch a new client for an immediate failure.
+const STARTUP_WATCH: Duration = Duration::from_secs(8);
+
+/// Starts the client and waits briefly to catch it dying on startup.
+/// Blocks, so never call this on the UI thread.
+pub fn launch_client(game_path: &Path, steam_root: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    {
-        launch_windows(game_path)
-    }
+    let mut command = {
+        let _ = steam_root;
+        windows_command(game_path)?
+    };
 
     #[cfg(target_os = "linux")]
+    let mut command = linux_command(game_path, steam_root)?;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        launch_linux(game_path)
+        let child = command
+            .spawn()
+            .map_err(|error| format!("Could not launch YgoMaster: {error}"))?;
+
+        watch_startup(child, STARTUP_WATCH)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = game_path;
+        let _ = (game_path, steam_root);
 
         Err("This operating system is not supported.".to_owned())
     }
 }
 
-#[cfg(target_os = "windows")]
-fn launch_windows(game_path: &Path) -> Result<(), String> {
-    let ygo_master = game_path.join("YgoMaster");
+fn watch_startup(mut child: Child, limit: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
 
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return startup_result(status),
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(format!("Could not monitor YgoMaster: {error}")),
+        }
+    }
+
+    // Collect the exit status eventually so no zombie process is left behind.
+    thread::spawn(move || child.wait());
+
+    Ok(())
+}
+
+fn startup_result(status: ExitStatus) -> Result<(), String> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("YgoMaster closed during startup ({status})."))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_command(game_path: &Path) -> Result<Command, String> {
+    let ygo_master = game_path.join("YgoMaster");
     let executable = ygo_master.join("YgoMasterClient.exe");
 
     if !executable.is_file() {
         return Err("YgoMasterClient.exe was not found.".to_owned());
     }
 
-    Command::new(&executable)
-        .current_dir(&ygo_master)
-        .spawn()
-        .map_err(|error| format!("Could not launch YgoMaster: {error}"))?;
+    let mut command = Command::new(executable);
+    command.current_dir(ygo_master);
 
-    Ok(())
+    Ok(command)
 }
 
 #[cfg(target_os = "linux")]
-fn launch_linux(game_path: &Path) -> Result<(), String> {
+fn linux_command(game_path: &Path, steam_root: &Path) -> Result<Command, String> {
     let ygo_master = game_path.join("YgoMaster");
-
     let mono_run = ygo_master.join("MonoRun.exe");
-
-    let client = ygo_master.join("YgoMasterClient.exe");
-
-    let mono = ygo_master.join("mono");
 
     if !mono_run.is_file() {
         return Err("MonoRun.exe was not found.".to_owned());
     }
 
-    if !client.is_file() {
+    if !ygo_master.join("YgoMasterClient.exe").is_file() {
         return Err("YgoMasterClient.exe was not found.".to_owned());
     }
 
-    if !mono.is_dir() {
+    if !ygo_master.join("mono").is_dir() {
         return Err("The YgoMaster Linux runtime is missing.".to_owned());
     }
 
-    let steam_root = find_steam_root()?;
-
-    let proton = find_proton(&steam_root)?;
-
-    let compat_data = launcher_data_dir()?.join("compatdata-linux");
+    let proton = find_proton(steam_root)?;
+    let compat_data = crate::client::data_dir()?.join("compatdata-linux");
 
     std::fs::create_dir_all(&compat_data).map_err(|error| {
         format!(
@@ -75,113 +107,119 @@ fn launch_linux(game_path: &Path) -> Result<(), String> {
         )
     })?;
 
-    Command::new(&proton)
+    let mut command = Command::new(proton);
+
+    command
         .arg("run")
-        .arg(&mono_run)
+        .arg(mono_run)
         .arg("YgoMasterClient.exe")
-        .current_dir(&ygo_master)
-        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &steam_root)
-        .env("STEAM_COMPAT_DATA_PATH", &compat_data)
-        .spawn()
-        .map_err(|error| {
-            format!(
-                "Could not launch YgoMaster with {}: {error}",
-                proton.display()
-            )
-        })?;
+        .current_dir(ygo_master)
+        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root)
+        .env("STEAM_COMPAT_DATA_PATH", compat_data);
 
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn launcher_data_dir() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(path).join("YgoLauncher"));
-    }
-
-    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not available.".to_owned())?;
-
-    Ok(PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("YgoLauncher"))
-}
-
-#[cfg(target_os = "linux")]
-fn find_steam_root() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not available.".to_owned())?;
-
-    let home = PathBuf::from(home);
-
-    let candidates = [
-        home.join(".steam/root"),
-        home.join(".local/share/Steam"),
-        home.join(".steam/debian-install"),
-    ];
-
-    for candidate in candidates {
-        if !candidate.exists() {
-            continue;
-        }
-
-        let resolved = candidate.canonicalize().unwrap_or(candidate);
-
-        if resolved.join("steamapps").is_dir() {
-            return Ok(resolved);
-        }
-    }
-
-    Err("Steam installation could not be found.".to_owned())
+    Ok(command)
 }
 
 #[cfg(target_os = "linux")]
 fn find_proton(steam_root: &Path) -> Result<PathBuf, String> {
-    let mut candidates = Vec::<PathBuf>::new();
+    // Proton is an ordinary Steam app, so it can be in any library folder.
+    let mut libraries = steamlocate::SteamDir::from_dir(steam_root)
+        .and_then(|steam| steam.library_paths())
+        .unwrap_or_default();
 
-    collect_protons(
-        &steam_root.join("steamapps").join("common"),
-        &mut candidates,
-    );
+    libraries.push(steam_root.to_owned());
 
-    collect_protons(&steam_root.join("compatibilitytools.d"), &mut candidates);
+    let mut parents: Vec<_> = libraries
+        .iter()
+        .map(|library| library.join("steamapps").join("common"))
+        .collect();
 
-    if candidates.is_empty() {
-        return Err("No Proton installation was found. \
-             Install Proton through Steam first."
-            .to_owned());
-    }
+    parents.push(steam_root.join("compatibilitytools.d"));
 
-    // Prefer Proton Experimental, matching our
-    // known-good manual Linux launch path.
-    if let Some(experimental) = candidates.iter().find(|path| {
-        path.to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("experimental")
-    }) {
-        return Ok(experimental.clone());
-    }
-
-    // Otherwise use the last naturally sorted
-    // candidate, which generally selects the
-    // newest installed Proton release.
-    candidates.sort();
-
-    candidates
-        .pop()
-        .ok_or_else(|| "No Proton installation was found.".to_owned())
+    parents
+        .iter()
+        .filter_map(|parent| std::fs::read_dir(parent).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter(|entry| entry.path().join("proton").is_file())
+        .max_by_key(|entry| proton_rank(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path().join("proton"))
+        .ok_or_else(|| {
+            "No Proton installation was found. Install Proton through Steam first.".to_owned()
+        })
 }
 
+/// Orders Proton builds: Experimental (the known-good launch path), then
+/// numbered Valve releases, then everything else, newest first within each.
 #[cfg(target_os = "linux")]
-fn collect_protons(parent: &Path, output: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+fn proton_rank(name: &str) -> (u8, Vec<u32>) {
+    // Compared as numbers: as text, "9.0" would sort above "10.0".
+    let version: Vec<u32> = name
+        .split(|character: char| !character.is_ascii_digit())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+
+    let tier = if name.to_ascii_lowercase().contains("experimental") {
+        2
+    } else if name.starts_with("Proton ") && !version.is_empty() {
+        1
+    } else {
+        0
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path().join("proton");
+    (tier, version)
+}
 
-        if path.is_file() {
-            output.push(path);
-        }
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::installer::WorkDirectory;
+
+    fn add_proton(parent: &Path, name: &str) -> PathBuf {
+        let path = parent.join(name).join("proton");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
+    #[test]
+    fn proton_is_found_in_other_libraries_and_ordered_numerically() {
+        let root = WorkDirectory::create().unwrap();
+        let steam = root.path.join("steam");
+        let other = root.path.join("other");
+
+        std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+        std::fs::write(
+            steam.join("steamapps/libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\"\n{{\n\"0\"\n{{\n\"path\" \"{}\"\n}}\n\"1\"\n{{\n\"path\" \"{}\"\n}}\n}}\n",
+                steam.display(),
+                other.display()
+            ),
+        )
+        .unwrap();
+
+        assert!(find_proton(&steam).is_err());
+
+        let ge = add_proton(&steam.join("compatibilitytools.d"), "GE-Proton11-1");
+        assert_eq!(find_proton(&steam).unwrap(), ge);
+
+        add_proton(&steam.join("steamapps/common"), "Proton 9.0 (Beta)");
+        let ten = add_proton(&other.join("steamapps/common"), "Proton 10.0");
+        assert_eq!(find_proton(&steam).unwrap(), ten);
+
+        let experimental = add_proton(&other.join("steamapps/common"), "Proton - Experimental");
+        assert_eq!(find_proton(&steam).unwrap(), experimental);
+    }
+
+    #[test]
+    fn startup_failures_are_reported() {
+        let run = |script: &str| {
+            let child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            watch_startup(child, Duration::from_millis(400))
+        };
+
+        assert!(run("exit 3").is_err());
+        assert!(run("exit 0").is_ok());
+        assert!(run("sleep 1").is_ok());
     }
 }
