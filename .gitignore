@@ -1,0 +1,9 @@
+target/
+/artifacts/
+
+# Backup folders and files from before the project used git
+.patch-backup-*/
+.installer-backup-*/
+.source-backup-*/
+*.backup-*
+*.before-linux-play-*
