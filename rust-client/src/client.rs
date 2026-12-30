@@ -1,6 +1,7 @@
 use crate::mode::{Mode, SERVER_HOST};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use std::{
     env, fs,
@@ -10,6 +11,12 @@ use std::{
 
 /// YgoMaster expands this to the value of `BaseIP`.
 const BASE_IP_PLACEHOLDER: &str = "{BaseIP}";
+
+/// Relative to the YgoMaster folder.
+pub const SETTINGS_FILE: &str = "Data/ClientData/ClientSettings.json";
+
+/// Marks a recovery code and the version of its format.
+const RECOVERY_PREFIX: &str = "YGO1-";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientState {
@@ -62,10 +69,23 @@ pub fn installed_mode(game_path: &Path) -> Option<Mode> {
 
 /// The YgoMaster release recorded by the installer.
 pub fn installed_version(game_path: &Path) -> Option<String> {
-    let version =
-        fs::read_to_string(game_path.join("YgoMaster").join(".ygolauncher-version")).ok()?;
+    let version = fs::read_to_string(
+        game_path
+            .join("YgoMaster")
+            .join(crate::carryover::VERSION_FILE),
+    )
+    .ok()?;
 
     Some(version.trim().to_owned()).filter(|version| !version.is_empty())
+}
+
+/// The Master Duel version the installed YgoMaster was made for.
+pub fn supported_game_version(game_path: &Path) -> Option<String> {
+    read_settings(game_path)
+        .ok()?
+        .get("SupportedGameVersion")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 pub fn configure_client(game_path: &Path, mode: Mode) -> Result<(), String> {
@@ -103,13 +123,163 @@ fn configure_client_in(game_path: &Path, identities: &Path, mode: Mode) -> Resul
         object.insert(key.to_owned(), value);
     }
 
-    let output = serde_json::to_string_pretty(&settings)
-        .map_err(|error| format!("Could not serialize ClientSettings.json: {error}"))?;
+    write_settings_file(&settings_path(game_path), &settings)
+}
 
-    let path = settings_path(game_path);
+/// Settings that `configure_client` always sets itself.
+pub fn is_managed_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "BaseIP"
+            | "BasePort"
+            | "SessionServerIP"
+            | "SessionServerPort"
+            | "MultiplayerToken"
+            | "DontAutoRunServerExe"
+    )
+}
 
-    write_atomic(&path, &format!("{output}\n"), false)
-        .map_err(|error| format!("Could not write {}: {error}", path.display()))
+/// Encodes every identity on this computer. Whoever has the code can play as
+/// this player.
+pub fn recovery_code() -> Result<String, String> {
+    recovery_code_in(&data_dir()?)
+}
+
+fn recovery_code_in(identities: &Path) -> Result<String, String> {
+    let mut tokens = serde_json::Map::new();
+
+    for mode in Mode::ALL {
+        if let Some(token) = read_identity(identities, mode)? {
+            tokens.insert(mode.label().to_owned(), Value::from(token));
+        }
+    }
+
+    if tokens.is_empty() {
+        return Err("There is no player identity yet. Finish setup first.".to_owned());
+    }
+
+    let payload = Value::Object(tokens).to_string();
+
+    Ok(format!(
+        "{RECOVERY_PREFIX}{}{}",
+        hex(payload.as_bytes()),
+        checksum(payload.as_bytes())
+    ))
+}
+
+/// Replaces the identities contained in the code and returns their modes. The
+/// current ones are kept beside them as `*.replaced-<time>`.
+pub fn restore_identities(code: &str) -> Result<Vec<Mode>, String> {
+    restore_identities_in(&data_dir()?, code)
+}
+
+fn restore_identities_in(identities: &Path, code: &str) -> Result<Vec<Mode>, String> {
+    let tokens = decode_recovery_code(code)
+        .ok_or_else(|| "That recovery code is incomplete or mistyped.".to_owned())?;
+
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    for (mode, token) in &tokens {
+        let path = identities.join(mode.token_filename());
+
+        if path.exists() && read_identity(identities, *mode).ok().flatten().as_ref() != Some(token)
+        {
+            let kept = identities.join(format!("{}.replaced-{seconds}", mode.token_filename()));
+
+            fs::copy(&path, kept).map_err(|error| {
+                format!(
+                    "Could not keep the current {} identity: {error}",
+                    mode.label()
+                )
+            })?;
+        }
+
+        save_identity(identities, *mode, token)?;
+    }
+
+    Ok(tokens.into_iter().map(|(mode, _)| mode).collect())
+}
+
+fn decode_recovery_code(code: &str) -> Option<Vec<(Mode, String)>> {
+    // Chat apps and line wrapping like to add whitespace.
+    let code: String = code.split_whitespace().collect();
+    let body = code.strip_prefix(RECOVERY_PREFIX)?;
+
+    let (payload, check) = body.split_at_checked(body.len().checked_sub(8)?)?;
+    let payload = unhex(payload)?;
+
+    if !checksum(&payload).eq_ignore_ascii_case(check) {
+        return None;
+    }
+
+    let tokens: Value = serde_json::from_slice(&payload).ok()?;
+
+    let tokens: Vec<_> = Mode::ALL
+        .into_iter()
+        .filter_map(|mode| {
+            let token = tokens.get(mode.label())?.as_str()?.trim();
+            (!token.is_empty()).then(|| (mode, token.to_owned()))
+        })
+        .collect();
+
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Catches truncated or mistyped codes.
+fn checksum(payload: &[u8]) -> String {
+    hex(&Sha256::digest(payload)[..4])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
+        .collect()
+}
+
+/// Removes identities and the home folder, which contains the user's name,
+/// from text that is about to be shared.
+pub fn redact(text: &str, game_path: Option<&Path>) -> String {
+    let mut secrets: Vec<String> = data_dir()
+        .map(|dir| {
+            Mode::ALL
+                .into_iter()
+                .filter_map(|mode| read_identity(&dir, mode).ok().flatten())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(settings) = game_path.and_then(|path| read_settings(path).ok()) {
+        secrets.extend(settings_token(&settings).map(str::to_owned));
+    }
+
+    let home = env::home_dir().map(|home| home.display().to_string());
+
+    redact_values(text, &secrets, home.as_deref())
+}
+
+fn redact_values(text: &str, secrets: &[String], home: Option<&str>) -> String {
+    let mut text = text.to_owned();
+
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret.as_str(), "[identity]");
+    }
+
+    match home.filter(|home| home.len() > 1) {
+        Some(home) => text.replace(home, "~"),
+        None => text,
+    }
 }
 
 /// Saves any token in the installed settings before a repair replaces them.
@@ -172,20 +342,26 @@ fn settings_token(settings: &Value) -> Option<&str> {
 }
 
 fn settings_path(game_path: &Path) -> PathBuf {
-    game_path
-        .join("YgoMaster")
-        .join("Data")
-        .join("ClientData")
-        .join("ClientSettings.json")
+    game_path.join("YgoMaster").join(SETTINGS_FILE)
 }
 
 fn read_settings(game_path: &Path) -> Result<Value, String> {
-    let path = settings_path(game_path);
+    read_settings_file(&settings_path(game_path))
+}
 
-    let text = fs::read_to_string(&path)
+pub fn read_settings_file(path: &Path) -> Result<Value, String> {
+    let text = fs::read_to_string(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
 
     json5::from_str(&text).map_err(|error| format!("Could not parse ClientSettings.json: {error}"))
+}
+
+pub fn write_settings_file(path: &Path, settings: &Value) -> Result<(), String> {
+    let output = serde_json::to_string_pretty(settings)
+        .map_err(|error| format!("Could not serialize ClientSettings.json: {error}"))?;
+
+    write_atomic(path, &format!("{output}\n"), false)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))
 }
 
 fn generate_token() -> Result<String, String> {
@@ -194,7 +370,7 @@ fn generate_token() -> Result<String, String> {
     getrandom::fill(&mut bytes)
         .map_err(|error| format!("Could not generate player identity: {error}"))?;
 
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex(&bytes))
 }
 
 fn read_identity(identities: &Path, mode: Mode) -> Result<Option<String>, String> {
@@ -430,6 +606,87 @@ mod tests {
 
         let settings = read_settings(fixture.game()).unwrap();
         assert_eq!(settings["ShowConsole"], Value::Bool(false));
+    }
+
+    #[test]
+    fn a_recovery_code_moves_a_player_to_another_computer() {
+        let first = Fixture::new(UPSTREAM);
+        first.configure(Mode::Sandbox);
+        let sandbox = first.token();
+        first.configure(Mode::Draft);
+        let draft = first.token();
+
+        let code = recovery_code_in(&first.identities()).unwrap();
+        assert!(!code.contains(&draft));
+
+        // The other computer already created an identity of its own.
+        let second = Fixture::new(UPSTREAM);
+        second.configure(Mode::Draft);
+        let replaced = second.token();
+
+        // Wrapped by a chat app.
+        let wrapped = format!(" {}\n {} ", &code[..40], &code[40..]);
+        assert_eq!(
+            restore_identities_in(&second.identities(), &wrapped).unwrap(),
+            Mode::ALL
+        );
+
+        second.configure(Mode::Draft);
+        assert_eq!(second.token(), draft);
+        second.configure(Mode::Sandbox);
+        assert_eq!(second.token(), sandbox);
+
+        let kept = fs::read_dir(second.identities())
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().contains(".replaced-"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(kept.path()).unwrap().trim(), replaced);
+    }
+
+    #[test]
+    fn damaged_recovery_codes_change_nothing() {
+        let fixture = Fixture::new(UPSTREAM);
+        assert!(recovery_code_in(&fixture.identities()).is_err());
+
+        fixture.configure(Mode::Draft);
+        let token = fixture.token();
+        let code = recovery_code_in(&fixture.identities()).unwrap();
+
+        let mut mistyped = code.clone().into_bytes();
+        mistyped[30] = if mistyped[30] == b'0' { b'1' } else { b'0' };
+        let mistyped = String::from_utf8(mistyped).unwrap();
+
+        for bad in [
+            "",
+            "YGO1-",
+            "YGO1-ééééé",
+            "hello",
+            &code[..code.len() - 1],
+            &mistyped,
+        ] {
+            assert!(
+                restore_identities_in(&fixture.identities(), bad).is_err(),
+                "{bad}"
+            );
+        }
+
+        assert_eq!(
+            read_identity(&fixture.identities(), Mode::Draft).unwrap(),
+            Some(token)
+        );
+    }
+
+    #[test]
+    fn shared_text_has_no_identity_or_home_folder() {
+        assert_eq!(
+            redact_values(
+                "/home/sam/game token=secret",
+                &["secret".to_owned(), String::new()],
+                Some("/home/sam")
+            ),
+            "~/game token=[identity]"
+        );
     }
 
     #[cfg(unix)]

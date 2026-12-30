@@ -1,3 +1,5 @@
+use crate::carryover::{self, VERSION_FILE};
+
 use sha2::{Digest, Sha256};
 
 use std::{
@@ -8,7 +10,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const LATEST_RELEASE_API: &str = "https://api.github.com/repos/pixeltris/YgoMaster/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/pixeltris/YgoMaster/releases";
+
+/// Newest first. Repairs rotate through these.
+const BACKUPS: [&str; 3] = [
+    ".ygolauncher-backup",
+    ".ygolauncher-backup-2",
+    ".ygolauncher-backup-3",
+];
 
 const LINUX_RUNTIME_URL: &str =
     "https://github.com/pixeltris/YgoMaster/releases/download/v1.50/YgoMaster-Linux-Data-v1.zip";
@@ -17,7 +26,7 @@ const LINUX_RUNTIME_URL: &str =
 const LINUX_RUNTIME_SHA256: &str =
     "292e2b91110f6217d5378925dd1c19ddc914c953da79b79dd029e997765ff647";
 
-const USER_AGENT: &str = concat!("YgoLauncher/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("YgoLauncher/", env!("CARGO_PKG_VERSION"));
 
 /// Covers the whole transfer, so it must leave room for slow connections.
 const DOWNLOAD_TIMEOUT_SECONDS: u64 = 900;
@@ -28,7 +37,12 @@ struct Release {
     sha256: Option<String>,
 }
 
-pub fn install_or_repair<F>(game_path: &Path, mut progress: F) -> Result<(), String>
+/// Installs the given release tag, or the latest one.
+pub fn install_or_repair<F>(
+    game_path: &Path,
+    version: Option<&str>,
+    mut progress: F,
+) -> Result<(), String>
 where
     F: FnMut(&str),
 {
@@ -40,9 +54,9 @@ where
 
     let release_extract = work.path.join("release");
 
-    progress("Checking latest YgoMaster release...");
+    progress("Checking YgoMaster releases...");
 
-    let release = latest_release()?;
+    let release = find_release(version)?;
 
     progress(&format!("Downloading YgoMaster {}...", release.version));
 
@@ -99,18 +113,29 @@ where
     Ok(())
 }
 
-fn latest_release() -> Result<Release, String> {
-    let response = minreq::get(LATEST_RELEASE_API)
+fn find_release(version: Option<&str>) -> Result<Release, String> {
+    let url = match version {
+        Some(version) => format!("{RELEASES_API}/tags/{version}"),
+        None => format!("{RELEASES_API}/latest"),
+    };
+
+    let response = minreq::get(url)
         .with_header("User-Agent", USER_AGENT)
         .with_header("Accept", "application/vnd.github+json")
         .with_timeout(30)
         .send()
-        .map_err(|error| format!("Could not check latest YgoMaster release: {error}"))?;
+        .map_err(|error| format!("Could not check YgoMaster releases: {error}"))?;
 
     if matches!(response.status_code, 403 | 429) {
         return Err(
             "GitHub is limiting requests from your network. Try again in an hour.".to_owned(),
         );
+    }
+
+    if let (404, Some(version)) = (response.status_code, version) {
+        return Err(format!(
+            "The server asks for YgoMaster {version}, which does not exist."
+        ));
     }
 
     if !(200..300).contains(&response.status_code) {
@@ -145,9 +170,7 @@ fn latest_release() -> Result<Release, String> {
         .find(|asset| {
             asset.get("name").and_then(|value| value.as_str()) == Some(expected_asset.as_str())
         })
-        .ok_or_else(|| {
-            format!("Latest YgoMaster release {version} does not contain {expected_asset}.")
-        })?;
+        .ok_or_else(|| format!("YgoMaster release {version} does not contain {expected_asset}."))?;
 
     let url = asset
         .get("url")
@@ -244,7 +267,7 @@ fn extract_zip(archive_path: &Path, destination: &Path) -> Result<(), String> {
 fn replace_installation(game_path: &Path, staged: &Path, version: &str) -> Result<(), String> {
     let destination = game_path.join("YgoMaster");
 
-    let backup = game_path.join(".ygolauncher-backup");
+    let backup = game_path.join(BACKUPS[0]);
 
     // A backup without an installation means an earlier run was interrupted, so
     // the backup is the only copy left. Restore it instead of deleting it.
@@ -254,13 +277,11 @@ fn replace_installation(game_path: &Path, staged: &Path, version: &str) -> Resul
         })?;
     }
 
-    if backup.exists() {
-        fs::remove_dir_all(&backup).map_err(|error| {
-            format!("Could not remove old backup {}: {error}", backup.display())
-        })?;
-    }
-
     let had_existing = destination.exists();
+
+    if had_existing {
+        rotate_backups(game_path)?;
+    }
 
     if had_existing {
         fs::rename(&destination, &backup).map_err(|error| {
@@ -271,21 +292,22 @@ Close YgoMaster/Master Duel and try again: {error}"
         })?;
     }
 
-    let result = install_staged(staged, &destination, version);
+    let previous = had_existing.then_some(backup.as_path());
+
+    let result = install_staged(staged, &destination, version, previous);
 
     if let Err(error) = result {
         if destination.exists() {
             let _ = fs::remove_dir_all(&destination);
         }
 
-        if had_existing && backup.exists() {
-            if let Err(restore_error) = fs::rename(&backup, &destination) {
-                return Err(format!(
-                    "{error}\n\
-Additionally, restoring the previous installation failed: \
-{restore_error}"
-                ));
-            }
+        if had_existing
+            && backup.exists()
+            && let Err(restore_error) = fs::rename(&backup, &destination)
+        {
+            return Err(format!(
+                "{error}\nAdditionally, restoring the previous installation failed: {restore_error}"
+            ));
         }
 
         return Err(error);
@@ -294,16 +316,51 @@ Additionally, restoring the previous installation failed: \
     Ok(())
 }
 
-fn install_staged(staged: &Path, destination: &Path, version: &str) -> Result<(), String> {
+/// Drops the oldest backup and frees the name of the newest.
+fn rotate_backups(game_path: &Path) -> Result<(), String> {
+    let oldest = game_path.join(BACKUPS[BACKUPS.len() - 1]);
+
+    // With a free slot, everything can shift without deleting anything.
+    let end = BACKUPS
+        .iter()
+        .position(|name| !game_path.join(name).exists())
+        .unwrap_or(BACKUPS.len() - 1);
+
+    if oldest.exists() && end == BACKUPS.len() - 1 {
+        fs::remove_dir_all(&oldest).map_err(|error| {
+            format!("Could not remove old backup {}: {error}", oldest.display())
+        })?;
+    }
+
+    for index in (0..end).rev() {
+        fs::rename(
+            game_path.join(BACKUPS[index]),
+            game_path.join(BACKUPS[index + 1]),
+        )
+        .map_err(|error| format!("Could not rotate backups: {error}"))?;
+    }
+
+    Ok(())
+}
+
+fn install_staged(
+    staged: &Path,
+    destination: &Path,
+    version: &str,
+    previous: Option<&Path>,
+) -> Result<(), String> {
     copy_directory(staged, destination)?;
 
     validate_staged_installation(destination)?;
 
-    fs::write(
-        destination.join(".ygolauncher-version"),
-        format!("{version}\n"),
-    )
-    .map_err(|error| format!("Could not write launcher version marker: {error}"))?;
+    fs::write(destination.join(VERSION_FILE), format!("{version}\n"))
+        .map_err(|error| format!("Could not write launcher version marker: {error}"))?;
+
+    carryover::record_release(destination)?;
+
+    if let Some(previous) = previous {
+        carryover::carry_over(previous, destination)?;
+    }
 
     Ok(())
 }
@@ -470,6 +527,22 @@ mod tests {
     }
 
     #[test]
+    fn the_three_newest_backups_are_kept() {
+        let work = WorkDirectory::create().unwrap();
+        let game = work.path.join("game");
+        let staged = staged_release(&work.path);
+
+        for number in 1..=6 {
+            replace_installation(&game, &staged, &format!("v{number}")).unwrap();
+        }
+
+        let version = |name: &str| fs::read_to_string(game.join(name).join(VERSION_FILE)).unwrap();
+
+        assert_eq!(version("YgoMaster"), "v6\n");
+        assert_eq!(BACKUPS.map(version), ["v5\n", "v4\n", "v3\n"]);
+    }
+
+    #[test]
     fn a_failed_install_restores_the_previous_one() {
         let work = WorkDirectory::create().unwrap();
         let game = work.path.join("game");
@@ -498,8 +571,28 @@ mod tests {
         write(&game.join("masterduel.exe"), "");
         fs::create_dir_all(game.join("masterduel_Data")).unwrap();
 
-        install_or_repair(&game, |_| {}).unwrap();
+        // A pinned older release, then an update that keeps player changes.
+        install_or_repair(&game, Some("v1.80"), |_| {}).unwrap();
+        write(&game.join("YgoMaster/Data/Players/Local/deck.json"), "mine");
 
-        assert!(game.join("YgoMaster/.ygolauncher-version").is_file());
+        let settings = game.join("YgoMaster").join(crate::client::SETTINGS_FILE);
+        let mut edited = crate::client::read_settings_file(&settings).unwrap();
+        assert_eq!(edited["DeckEditorShowStats"], false);
+        edited["DeckEditorShowStats"] = true.into();
+        crate::client::write_settings_file(&settings, &edited).unwrap();
+
+        install_or_repair(&game, None, |_| {}).unwrap();
+
+        let updated = crate::client::read_settings_file(&settings).unwrap();
+        assert_eq!(updated["DeckEditorShowStats"], true);
+        assert!(
+            game.join("YgoMaster/Data/Players/Local/deck.json")
+                .is_file()
+        );
+        assert_ne!(
+            fs::read_to_string(game.join("YgoMaster").join(VERSION_FILE)).unwrap(),
+            "v1.80\n"
+        );
+        assert!(install_or_repair(&game, Some("v0.0-none"), |_| {}).is_err());
     }
 }

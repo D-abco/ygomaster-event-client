@@ -117,6 +117,14 @@ fn linux_command(game_path: &Path, steam_root: &Path) -> Result<Command, String>
         .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root)
         .env("STEAM_COMPAT_DATA_PATH", compat_data);
 
+    // Not done on Windows, where YgoMaster has its own optional console.
+    if let Ok(log) = crate::log::client_log_path()
+        .and_then(|path| std::fs::File::create(path).map_err(|error| error.to_string()))
+        && let Ok(copy) = log.try_clone()
+    {
+        command.stdout(log).stderr(copy);
+    }
+
     Ok(command)
 }
 
@@ -152,11 +160,7 @@ fn find_proton(steam_root: &Path) -> Result<PathBuf, String> {
 /// numbered Valve releases, then everything else, newest first within each.
 #[cfg(target_os = "linux")]
 fn proton_rank(name: &str) -> (u8, Vec<u32>) {
-    // Compared as numbers: as text, "9.0" would sort above "10.0".
-    let version: Vec<u32> = name
-        .split(|character: char| !character.is_ascii_digit())
-        .filter_map(|part| part.parse().ok())
-        .collect();
+    let version = crate::manifest::version_numbers(name);
 
     let tier = if name.to_ascii_lowercase().contains("experimental") {
         2
