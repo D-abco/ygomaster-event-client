@@ -29,7 +29,9 @@ pub fn launch_client(game_path: &Path, steam_root: &Path) -> Result<(), String> 
             .spawn()
             .map_err(|error| format!("Could not launch YgoMaster: {error}"))?;
 
-        watch_startup(child, STARTUP_WATCH)
+        watch_startup(child, STARTUP_WATCH, |status| {
+            crate::log::write(&format!("YgoMaster closed ({status})."));
+        })
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -40,7 +42,8 @@ pub fn launch_client(game_path: &Path, steam_root: &Path) -> Result<(), String> 
     }
 }
 
-fn watch_startup(mut child: Child, limit: Duration) -> Result<(), String> {
+/// `on_exit` runs if the client closes after the watch has ended.
+fn watch_startup(mut child: Child, limit: Duration, on_exit: fn(ExitStatus)) -> Result<(), String> {
     let deadline = Instant::now() + limit;
 
     while Instant::now() < deadline {
@@ -52,7 +55,11 @@ fn watch_startup(mut child: Child, limit: Duration) -> Result<(), String> {
     }
 
     // Collect the exit status eventually so no zombie process is left behind.
-    thread::spawn(move || child.wait());
+    thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            on_exit(status);
+        }
+    });
 
     Ok(())
 }
@@ -98,6 +105,8 @@ fn linux_command(game_path: &Path, steam_root: &Path) -> Result<Command, String>
     }
 
     let proton = find_proton(steam_root)?;
+    crate::log::write(&format!("Using {}", proton.display()));
+
     let compat_data = crate::client::data_dir()?.join("compatdata-linux");
 
     std::fs::create_dir_all(&compat_data).map_err(|error| {
@@ -156,15 +165,16 @@ fn find_proton(steam_root: &Path) -> Result<PathBuf, String> {
         })
 }
 
-/// Orders Proton builds: Experimental (the known-good launch path), then
-/// numbered Valve releases, then everything else, newest first within each.
+/// Orders Proton builds: numbered Valve releases, then Experimental, then
+/// everything else, newest first within each. Experimental changes without
+/// notice, and a bleeding-edge build of it has crashed on the title screen.
 #[cfg(target_os = "linux")]
 fn proton_rank(name: &str) -> (u8, Vec<u32>) {
     let version = crate::manifest::version_numbers(name);
 
-    let tier = if name.to_ascii_lowercase().contains("experimental") {
+    let tier = if name.starts_with("Proton ") && !version.is_empty() {
         2
-    } else if name.starts_with("Proton ") && !version.is_empty() {
+    } else if name.to_ascii_lowercase().contains("experimental") {
         1
     } else {
         0
@@ -207,19 +217,29 @@ mod tests {
         let ge = add_proton(&steam.join("compatibilitytools.d"), "GE-Proton11-1");
         assert_eq!(find_proton(&steam).unwrap(), ge);
 
-        add_proton(&steam.join("steamapps/common"), "Proton 9.0 (Beta)");
-        let ten = add_proton(&other.join("steamapps/common"), "Proton 10.0");
-        assert_eq!(find_proton(&steam).unwrap(), ten);
-
         let experimental = add_proton(&other.join("steamapps/common"), "Proton - Experimental");
         assert_eq!(find_proton(&steam).unwrap(), experimental);
+
+        // Stable releases win, even when they are older.
+        add_proton(&steam.join("steamapps/common"), "Proton 9.0 (Beta)");
+        let ten = add_proton(&other.join("steamapps/common"), "Proton 10.0");
+        add_proton(&other.join("steamapps/common"), "Proton Hotfix");
+        assert_eq!(find_proton(&steam).unwrap(), ten);
+    }
+
+    /// Prints what Play would use on this computer.
+    #[test]
+    #[ignore = "needs an installed Steam"]
+    fn finds_the_installed_proton() {
+        let steam = steamlocate::locate().unwrap();
+        println!("Proton: {}", find_proton(steam.path()).unwrap().display());
     }
 
     #[test]
     fn startup_failures_are_reported() {
         let run = |script: &str| {
             let child = Command::new("sh").args(["-c", script]).spawn().unwrap();
-            watch_startup(child, Duration::from_millis(400))
+            watch_startup(child, Duration::from_millis(400), |_| {})
         };
 
         assert!(run("exit 3").is_err());
